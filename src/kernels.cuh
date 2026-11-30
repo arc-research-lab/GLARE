@@ -298,7 +298,7 @@ __global__ void gradient_magnitude_axis1_kernel(const float* __restrict__ v_o1, 
 // ===========================================================================
 // 6. Generic DSL Pointwise, Compare, Where, and Digitize Kernels
 // ===========================================================================
-enum PointwiseOp { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MAX, OP_MIN };
+enum CompareOp   { CMP_GT, CMP_GE, CMP_LT, CMP_LE, CMP_EQ, CMP_NE };
 
 enum PointwiseOp { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MAX, OP_MIN, OP_OR, OP_AND, OP_XOR };
 
