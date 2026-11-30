@@ -36,7 +36,10 @@ nvcc -O3 -arch=native generated.cu -o pipeline
 | :--- | :--- | :--- |
 | ```InputImage(name, height, width, total_frames, path)``` | Declare an input frame stack; reads from the file determined by ```path``` | 2D Frame Stack |
 | ```set_warp_matrix(matrix)``` | Sets the 3x3 correction matrix for `warp()`; the code automatically computes transformation coordinates based off of this matrix. | -- | 
-| ```frame_range(start, end)``` | Provides the range of frames for the computation listed later. Bounds can either be constant ```int``` values or scalar ```Node``` outputs. | Context | 
+| ```frame_range(start, end) as i``` | Provides the range of frames for the computation listed later. Bounds can either be constant ```int``` values or scalar ```Node``` outputs; `i` represents current frame index. | Context, scalar `i` | 
+| ```state(init_value=0.0, height=480, width=640)``` | Allocates a persistent single-frame buffer, initialized to `init_value` and carried across frames | 2D Frame | 
+| ```state_var.assign(expr)``` | Updates a ```state``` buffer at the end of each frame iteration | -- |
+| ```zeros(height, width)```, ```ones(height, width)```, ```full(val, height, width)``` | Creates constant-filled placeholder frames | 2D Frame | 
 | ```warp(img, matrix=None)``` | Perspective transformation using precomputed lookup table. | 2D Frame| 
 | ```gaussian_laplace(img, sigma=1.0)```| 2D Laplacian of Gaussian filter | 2D Frame | 
 | ```gaussian_gradient_magnitude(img, sigma=1.0)``` | 2D Gaussian gradient magnitude | 2D Frame | 
@@ -46,7 +49,8 @@ nvcc -O3 -arch=native generated.cu -o pipeline
 | ```array_min(img) / array_max(img)``` | Minimum or maximum of entire frame | Scalar | 
 | ```where(cond, x, y=0.0)``` | Elementwise where (```x``` where ```cond``` is true, else ```y```) | 2D Frame | 
 | ```+```, ```-```, ```*```, ```\```, ```maximum```, ```minimum``` | Elementwise arithmetic | 2D Frame | 
-| ```>```, ```>=```, ```<```, ```<=```, ```==```, ```!=``` | Elementwise comparisons, produces ```1.0``` or ```0.0``` depending on True or False | 2D Frame
+| ```>```, ```>=```, ```<```, ```<=```, ```==```, ```!=``` | Elementwise comparisons, produces ```1.0``` or ```0.0``` depending on True or False | 2D Frame | 
+| ```\|```, ```&```, ```^```| Elementwise logical OR, logical AND, and integer bitwise XOR | 2D Frame | 
 
 ## File Formatting
 
