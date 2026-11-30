@@ -497,6 +497,16 @@ __global__ void otsu_finalize_kernel(const int* hist, const float* minmax, const
 // ===========================================================================
 // 8. Host Inline Wrappers (Called by your DSL's generated run_pipeline)
 // ===========================================================================
+
+__global__ void float_to_int_mask_kernel(const float* src, int* dst) {
+    const int p = pixel_index();
+    if (p < FRAME_SIZE) dst[p] = (src[p] != 0.0f) ? 1 : 0;
+}
+
+__global__ void int_to_float_scalar_kernel(const int* src, float* dst) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *dst = static_cast<float>(*src);
+}
+
 inline void label(const int* fg, Workspace& ws, int* count) {
     label_init_kernel<<<PIXEL_BLOCKS, BLOCK>>>(fg, ws.labels, count);
     label_merge_kernel<<<PIXEL_BLOCKS, BLOCK>>>(fg, ws.labels);
