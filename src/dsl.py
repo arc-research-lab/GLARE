@@ -1,31 +1,21 @@
 from __future__ import annotations
+
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import itertools
 import math
+from typing import Union
 
-_id_counter = itertools.count()
-
-
-def _fresh_var(prefix="buf"):
-  return f"{prefix}_{next(_id_counter)}"
-
-
-FrameBound = "int | Node | ScalarIndex"
-ScalarOrNode = "Node | ScalarIndex | float | int"
-
-
-@dataclass(frozen=True)
-class ScalarIndex:
-  """Represents a specific frame index of a scalar Node, e.g. min_val[0]."""
-
-  node: Node
-  frame_idx: int = 0
-
-
+# ==============================================================================
+# 1. Global Context & Naming State
+# ==============================================================================
+_var_counter = itertools.count()
 _current_frame_range: tuple[FrameBound, FrameBound] | None = None
-
 _default_warp_matrix: list[list[float]] | None = None
+
+
+def _fresh_var(prefix: str = "buf") -> str:
+  return f"{prefix}_{next(_var_counter)}"
 
 
 def set_warp_matrix(matrix) -> None:
@@ -35,67 +25,52 @@ def set_warp_matrix(matrix) -> None:
       [float(matrix[r][c]) for c in range(3)] for r in range(3)
   ]
 
-@contextmanager
-def frame_range(start: FrameBound, end: FrameBound):
-  global _current_frame_range
-  for bound in (start, end):
-    if isinstance(bound, Node) and not bound.is_scalar:
-      raise ValueError(
-          "frame_range() bounds must be ints or scalar Nodes (e.g. array_min,"
-          " threshold)."
-      )
-  prev = _current_frame_range
-  _current_frame_range = (start, end)
-  try:
-    yield
-  finally:
-    _current_frame_range = prev
-
 
 # ==============================================================================
-# 1. SciPy-Exact 1D Gaussian Filter Tap Generator
+# 2. Core IR Nodes & Operator Overloading
 # ==============================================================================
-def _gaussian_kernel1d(
-    sigma: float, order: int, truncate: float = 4.0
-) -> list[float]:
-  radius = int(truncate * float(sigma) + 0.5)
-  sigma2 = sigma * sigma
-  x = list(range(-radius, radius + 1))
-  phi_x = [math.exp(-0.5 / sigma2 * (xi * xi)) for xi in x]
-  s = sum(phi_x)
-  phi_x = [p / s for p in phi_x]
-
-  if order == 0:
-    weights = phi_x
-  elif order == 1:
-    weights = [-xi / sigma2 * p for xi, p in zip(x, phi_x)]
-  elif order == 2:
-    weights = [(xi * xi / sigma2 - 1.0) / sigma2 * p for xi, p in zip(x, phi_x)]
-  else:
-    raise ValueError(f"Unsupported Gaussian derivative order: {order}")
-
-  return list(reversed(weights))
+ScalarOrNode = Union["Node", "ScalarIndex", int, float]
+FrameBound = Union[int, "Node", "ScalarIndex"]
 
 
-# ==============================================================================
-# 2. Base IR Node
-# ==============================================================================
+def _compute_max_frames(
+    start_f: FrameBound, end_f: FrameBound, *sources: ScalarOrNode
+) -> int:
+  if isinstance(start_f, int) and isinstance(end_f, int):
+    return max(1, end_f - start_f)
+  if isinstance(end_f, int):
+    return max(1, end_f)
+  for src in sources:
+    if isinstance(src, InputImage):
+      return src.total_frames
+    if isinstance(src, Node) and not src.is_scalar:
+      return src.max_frames
+  raise ValueError(
+      "Cannot infer buffer capacity when end_frame is a dynamic scalar node "
+      "and no reference InputImage or 2D frame node is present."
+  )
+
+
 class Node:
   var_name: str
   width: int
   height: int
   start_frame: FrameBound
   end_frame: FrameBound
-  max_frames: int  # Static upper-bound frame count for cudaMalloc sizing
+  max_frames: int
   is_scalar: bool = False
 
-  __hash__ = object.__hash__
+  def __hash__(self) -> int:
+    return id(self)
 
-  def __getitem__(self, idx: int) -> ScalarIndex:
+  def __getitem__(self, frame_idx: int) -> ScalarIndex:
     if not self.is_scalar:
-      raise TypeError("Only scalar Nodes support frame indexing (e.g. min_val[0]).")
-    return ScalarIndex(node=self, frame_idx=idx)
+      raise TypeError("Frame indexing is only supported on scalar nodes.")
+    if not isinstance(frame_idx, int):
+      raise TypeError("Frame index must be a constant integer.")
+    return ScalarIndex(node=self, frame_idx=frame_idx)
 
+  # Arithmetic
   def __add__(self, other: ScalarOrNode) -> PointwiseNode:
     return PointwiseNode("add", self, other)
 
@@ -120,6 +95,26 @@ class Node:
   def __rtruediv__(self, other: ScalarOrNode) -> PointwiseNode:
     return PointwiseNode("div", other, self)
 
+  # Bitwise / Logical
+  def __or__(self, other: ScalarOrNode) -> PointwiseNode:
+    return PointwiseNode("or", self, other)
+
+  def __ror__(self, other: ScalarOrNode) -> PointwiseNode:
+    return PointwiseNode("or", other, self)
+
+  def __and__(self, other: ScalarOrNode) -> PointwiseNode:
+    return PointwiseNode("and", self, other)
+
+  def __rand__(self, other: ScalarOrNode) -> PointwiseNode:
+    return PointwiseNode("and", other, self)
+
+  def __xor__(self, other: ScalarOrNode) -> PointwiseNode:
+    return PointwiseNode("xor", self, other)
+
+  def __rxor__(self, other: ScalarOrNode) -> PointwiseNode:
+    return PointwiseNode("xor", other, self)
+
+  # Comparisons
   def __gt__(self, other: ScalarOrNode) -> CompareNode:
     return CompareNode(">", self, other)
 
@@ -139,28 +134,20 @@ class Node:
     return CompareNode("!=", self, other)
 
 
-def _compute_max_frames(
-    start: FrameBound, end: FrameBound, ref: Node
-) -> int:
-  """Computes a safe static upper bound on frame count for GPU memory allocation."""
-  if isinstance(start, int) and isinstance(end, int):
-    return max(1, end - start)
-  if isinstance(end, int):
-    return max(1, end)
-  return ref.max_frames
+@dataclass(frozen=True)
+class ScalarIndex:
+  node: Node
+  frame_idx: int
 
 
-# ==============================================================================
-# 3. IR Node Subclasses
-# ==============================================================================
 @dataclass(eq=False)
 class InputImage(Node):
   name: str
-  width: int
   height: int
+  width: int
   total_frames: int
-  warp_matrix = None
   path: str | None = None
+  warp_matrix: list[list[float]] | None = None
   var_name: str = field(init=False)
   start_frame: int = field(default=0, init=False)
   end_frame: int = field(init=False)
@@ -170,6 +157,180 @@ class InputImage(Node):
     self.var_name = self.name
     self.end_frame = self.total_frames
     self.max_frames = self.total_frames
+    if self.warp_matrix is not None:
+      self.warp_matrix = [
+          [float(self.warp_matrix[r][c]) for c in range(3)] for r in range(3)
+      ]
+
+
+@dataclass(eq=False)
+class FrameIndex(Node):
+  """Symbolic node representing the current loop index `f` inside frame_range."""
+
+  var_name: str = field(default="f", init=False)
+  width: int = field(default=1, init=False)
+  height: int = field(default=1, init=False)
+  is_scalar: bool = field(default=True, init=False)
+  start_frame: FrameBound = field(init=False)
+  end_frame: FrameBound = field(init=False)
+  max_frames: int = field(default=1, init=False)
+
+  def __post_init__(self):
+    if _current_frame_range is None:
+      raise RuntimeError(
+          "FrameIndex must be created inside 'with frame_range(start, end)'"
+      )
+    self.start_frame, self.end_frame = _current_frame_range
+
+
+@dataclass(eq=False)
+class StateNode(Node):
+  """Persistent single-frame (height x width) GPU buffer carried across frames."""
+
+  init_value: float = 0.0
+  width: int = 640
+  height: int = 480
+  var_name: str = field(default_factory=lambda: _fresh_var("state"), init=False)
+  start_frame: int = field(default=0, init=False)
+  end_frame: int = field(default=1, init=False)
+  max_frames: int = field(default=1, init=False)
+  _assignments: list[StateAssignNode] = field(default_factory=list, init=False)
+
+  def assign(self, expr: Node) -> StateAssignNode:
+    node = StateAssignNode(target=self, value=expr)
+    self._assignments.append(node)
+    return node
+
+@dataclass(eq=False)
+class StateAssignNode(Node):
+  """Writes `value` back into the persistent `target` StateNode on each frame."""
+
+  target: StateNode
+  value: Node
+  var_name: str = field(init=False)
+  width: int = field(init=False)
+  height: int = field(init=False)
+  start_frame: FrameBound = field(init=False)
+  end_frame: FrameBound = field(init=False)
+  max_frames: int = field(default=1, init=False)
+
+  def __post_init__(self):
+    if _current_frame_range is None:
+      raise RuntimeError(
+          "StateNode.assign() must be called inside 'with frame_range(start,"
+          " end)'"
+      )
+    self.var_name = self.target.var_name
+    self.width, self.height = self.target.width, self.target.height
+    self.start_frame, self.end_frame = _current_frame_range
+
+
+@dataclass(eq=False)
+class FillNode(Node):
+  value: float
+  width: int
+  height: int
+  var_name: str = field(default_factory=lambda: _fresh_var("buf"), init=False)
+  start_frame: FrameBound = field(init=False)
+  end_frame: FrameBound = field(init=False)
+  max_frames: int = field(init=False)
+
+  def __post_init__(self):
+    if _current_frame_range is None:
+      raise RuntimeError(
+          "zeros()/ones()/full() must be called inside 'with frame_range(start,"
+          " end)'"
+      )
+    self.start_frame, self.end_frame = _current_frame_range
+    if isinstance(self.start_frame, int) and isinstance(self.end_frame, int):
+      self.max_frames = max(1, self.end_frame - self.start_frame)
+    elif isinstance(self.end_frame, int):
+      self.max_frames = max(1, self.end_frame)
+    else:
+      raise ValueError(
+          "zeros()/ones()/full() requires a static integer end frame when"
+          " no reference image is given."
+      )
+
+
+@dataclass(eq=False)
+class PointwiseNode(Node):
+  op: str
+  left: ScalarOrNode
+  right: ScalarOrNode
+  var_name: str = field(default_factory=lambda: _fresh_var("buf"), init=False)
+  width: int = field(init=False)
+  height: int = field(init=False)
+  start_frame: FrameBound = field(init=False)
+  end_frame: FrameBound = field(init=False)
+  max_frames: int = field(init=False)
+
+  def __post_init__(self):
+    if _current_frame_range is None:
+      raise RuntimeError(
+          f"Operation '{self.op}' must be called inside 'with"
+          " frame_range(start, end)'"
+      )
+    self.start_frame, self.end_frame = _current_frame_range
+    self.width, self.height, self.is_scalar = _infer_shape(
+        self.left, self.right
+    )
+    self.max_frames = _compute_max_frames(
+        self.start_frame, self.end_frame, self.left, self.right
+    )
+
+
+@dataclass(eq=False)
+class CompareNode(Node):
+  op: str
+  left: ScalarOrNode
+  right: ScalarOrNode
+  var_name: str = field(default_factory=lambda: _fresh_var("mask"), init=False)
+  width: int = field(init=False)
+  height: int = field(init=False)
+  start_frame: FrameBound = field(init=False)
+  end_frame: FrameBound = field(init=False)
+  max_frames: int = field(init=False)
+
+  def __post_init__(self):
+    if _current_frame_range is None:
+      raise RuntimeError(
+          f"Comparison '{self.op}' must be called inside 'with"
+          " frame_range(start, end)'"
+      )
+    self.start_frame, self.end_frame = _current_frame_range
+    self.width, self.height, self.is_scalar = _infer_shape(
+        self.left, self.right
+    )
+    self.max_frames = _compute_max_frames(
+        self.start_frame, self.end_frame, self.left, self.right
+    )
+
+
+@dataclass(eq=False)
+class WhereNode(Node):
+  cond: Node
+  x: ScalarOrNode
+  y: ScalarOrNode
+  var_name: str = field(default_factory=lambda: _fresh_var("buf"), init=False)
+  width: int = field(init=False)
+  height: int = field(init=False)
+  start_frame: FrameBound = field(init=False)
+  end_frame: FrameBound = field(init=False)
+  max_frames: int = field(init=False)
+
+  def __post_init__(self):
+    if _current_frame_range is None:
+      raise RuntimeError(
+          "where() must be called inside 'with frame_range(start, end)'"
+      )
+    self.start_frame, self.end_frame = _current_frame_range
+    self.width, self.height, self.is_scalar = _infer_shape(
+        self.cond, self.x, self.y
+    )
+    self.max_frames = _compute_max_frames(
+        self.start_frame, self.end_frame, self.cond, self.x, self.y
+    )
 
 
 @dataclass(eq=False)
@@ -207,10 +368,11 @@ class WarpNode(Node):
         self.start_frame, self.end_frame, self.source
     )
 
+
 @dataclass(eq=False)
 class GaussianLaplaceNode(Node):
   source: Node
-  sigma: float
+  sigma: float = 1.0
   var_name: str = field(default_factory=lambda: _fresh_var("buf"), init=False)
   width: int = field(init=False)
   height: int = field(init=False)
@@ -234,7 +396,7 @@ class GaussianLaplaceNode(Node):
 @dataclass(eq=False)
 class GaussianGradientMagnitudeNode(Node):
   source: Node
-  sigma: float
+  sigma: float = 1.0
   var_name: str = field(default_factory=lambda: _fresh_var("buf"), init=False)
   width: int = field(init=False)
   height: int = field(init=False)
@@ -256,29 +418,11 @@ class GaussianGradientMagnitudeNode(Node):
 
 
 @dataclass(eq=False)
-class LabelNode(Node):
-  source: Node
-  var_name: str = field(default_factory=lambda: _fresh_var("scal"), init=False)
-  width: int = field(default=1, init=False)
-  height: int = field(default=1, init=False)
-  is_scalar: bool = field(default=True, init=False)
-  start_frame: FrameBound = field(init=False)
-  end_frame: FrameBound = field(init=False)
-  max_frames: int = field(init=False)
-
-  def __post_init__(self):
-    if _current_frame_range is None:
-      raise RuntimeError("label() must be called inside 'with frame_range(start, end)'")
-    self.start_frame, self.end_frame = _current_frame_range
-    self.max_frames = _compute_max_frames(
-        self.start_frame, self.end_frame, self.source
-    )
-
-
-@dataclass(eq=False)
 class ThresholdNode(Node):
   source: Node
-  var_name: str = field(default_factory=lambda: _fresh_var("scal"), init=False)
+  var_name: str = field(
+      default_factory=lambda: _fresh_var("thresh"), init=False
+  )
   width: int = field(default=1, init=False)
   height: int = field(default=1, init=False)
   is_scalar: bool = field(default=True, init=False)
@@ -298,104 +442,10 @@ class ThresholdNode(Node):
 
 
 @dataclass(eq=False)
-class PointwiseNode(Node):
-  op: str
-  left: ScalarOrNode
-  right: ScalarOrNode
-  var_name: str = field(default_factory=lambda: _fresh_var("buf"), init=False)
-  width: int = field(init=False)
-  height: int = field(init=False)
-  start_frame: FrameBound = field(init=False)
-  end_frame: FrameBound = field(init=False)
-  max_frames: int = field(init=False)
-
-  def __post_init__(self):
-    if _current_frame_range is None:
-      raise RuntimeError(
-          "pointwise operations must be called inside 'with frame_range(start,"
-          " end)'"
-      )
-    ref = next(
-        (
-            x
-            for x in (self.left, self.right)
-            if isinstance(x, Node) and not x.is_scalar
-        ),
-        None,
-    )
-    if ref is None:
-      first = self.left.node if isinstance(self.left, ScalarIndex) else self.left
-      second = (
-          self.right.node if isinstance(self.right, ScalarIndex) else self.right
-      )
-      ref = first if isinstance(first, Node) else second
-      self.is_scalar = True
-    assert isinstance(ref, Node)
-    self.width, self.height = ref.width, ref.height
-    self.start_frame, self.end_frame = _current_frame_range
-    self.max_frames = _compute_max_frames(
-        self.start_frame, self.end_frame, ref
-    )
-
-
-@dataclass(eq=False)
-class CompareNode(Node):
-  op: str
-  left: ScalarOrNode
-  right: ScalarOrNode
-  var_name: str = field(default_factory=lambda: _fresh_var("mask"), init=False)
-  width: int = field(init=False)
-  height: int = field(init=False)
-  start_frame: FrameBound = field(init=False)
-  end_frame: FrameBound = field(init=False)
-  max_frames: int = field(init=False)
-
-  def __post_init__(self):
-    if _current_frame_range is None:
-      raise RuntimeError(
-          "comparisons must be called inside 'with frame_range(start, end)'"
-      )
-    ref = next(
-        (
-            x
-            for x in (self.left, self.right)
-            if isinstance(x, Node) and not x.is_scalar
-        ),
-        None,
-    )
-    assert isinstance(ref, Node)
-    self.width, self.height = ref.width, ref.height
-    self.start_frame, self.end_frame = _current_frame_range
-    self.max_frames = _compute_max_frames(
-        self.start_frame, self.end_frame, ref
-    )
-
-
-@dataclass(eq=False)
-class WhereNode(Node):
-  cond: CompareNode
-  x: ScalarOrNode
-  y: ScalarOrNode
-  var_name: str = field(default_factory=lambda: _fresh_var("buf"), init=False)
-  width: int = field(init=False)
-  height: int = field(init=False)
-  start_frame: FrameBound = field(init=False)
-  end_frame: FrameBound = field(init=False)
-  max_frames: int = field(init=False)
-
-  def __post_init__(self):
-    if _current_frame_range is None:
-      raise RuntimeError("where() must be called inside 'with frame_range(start, end)'")
-    self.width, self.height = self.cond.width, self.cond.height
-    self.start_frame, self.end_frame = _current_frame_range
-    self.max_frames = self.cond.max_frames
-
-
-@dataclass(eq=False)
 class DigitizeNode(Node):
   source: Node
   thresh: ScalarOrNode
-  var_name: str = field(default_factory=lambda: _fresh_var("buf"), init=False)
+  var_name: str = field(default_factory=lambda: _fresh_var("dig"), init=False)
   width: int = field(init=False)
   height: int = field(init=False)
   start_frame: FrameBound = field(init=False)
@@ -407,20 +457,18 @@ class DigitizeNode(Node):
       raise RuntimeError(
           "digitize() must be called inside 'with frame_range(start, end)'"
       )
-    if isinstance(self.thresh, Node) and not self.thresh.is_scalar:
-      raise ValueError(
-          "digitize() threshold must be a constant or scalar node"
-      )
     self.width, self.height = self.source.width, self.source.height
     self.start_frame, self.end_frame = _current_frame_range
-    self.max_frames = self.source.max_frames
+    self.max_frames = _compute_max_frames(
+        self.start_frame, self.end_frame, self.source, self.thresh
+    )
 
 
 @dataclass(eq=False)
 class ReduceNode(Node):
   op: str
   source: Node
-  var_name: str = field(default_factory=lambda: _fresh_var("scal"), init=False)
+  var_name: str = field(default_factory=lambda: _fresh_var("red"), init=False)
   width: int = field(default=1, init=False)
   height: int = field(default=1, init=False)
   is_scalar: bool = field(default=True, init=False)
@@ -435,14 +483,87 @@ class ReduceNode(Node):
           " end)'"
       )
     self.start_frame, self.end_frame = _current_frame_range
-    self.max_frames = self.source.max_frames
+    self.max_frames = _compute_max_frames(
+        self.start_frame, self.end_frame, self.source
+    )
+
+
+@dataclass(eq=False)
+class LabelNode(Node):
+  source: Node
+  var_name: str = field(default_factory=lambda: _fresh_var("lbl"), init=False)
+  width: int = field(default=1, init=False)
+  height: int = field(default=1, init=False)
+  is_scalar: bool = field(default=True, init=False)
+  start_frame: FrameBound = field(init=False)
+  end_frame: FrameBound = field(init=False)
+  max_frames: int = field(init=False)
+
+  def __post_init__(self):
+    if _current_frame_range is None:
+      raise RuntimeError(
+          "label() must be called inside 'with frame_range(start, end)'"
+      )
+    self.start_frame, self.end_frame = _current_frame_range
+    self.max_frames = _compute_max_frames(
+        self.start_frame, self.end_frame, self.source
+    )
+
+
+def _infer_shape(*items: ScalarOrNode) -> tuple[int, int, bool]:
+  w, h, has_2d = 1, 1, False
+  for item in items:
+    if isinstance(item, Node) and not item.is_scalar:
+      if has_2d and (item.width != w or item.height != h):
+        raise ValueError(
+            f"Shape mismatch: ({h}, {w}) vs ({item.height}, {item.width})"
+        )
+      w, h, has_2d = item.width, item.height, True
+  return w, h, not has_2d
 
 
 # ==============================================================================
-# 4. User-Facing DSL Functions
+# 3. User-Facing DSL Functions & Context Manager
 # ==============================================================================
-def warp(img: Node) -> WarpNode:
-  return WarpNode(source=img)
+@contextmanager
+def frame_range(start: FrameBound, end: FrameBound):
+  global _current_frame_range
+  for bound in (start, end):
+    if isinstance(bound, Node) and not bound.is_scalar:
+      raise ValueError(
+          "frame_range() bounds must be ints or scalar Nodes (e.g. array_min,"
+          " threshold)."
+      )
+  prev = _current_frame_range
+  _current_frame_range = (start, end)
+  try:
+    yield FrameIndex()
+  finally:
+    _current_frame_range = prev
+
+
+def state(
+    init_value: float = 0.0, height: int = 480, width: int = 640
+) -> StateNode:
+  return StateNode(init_value=float(init_value), width=width, height=height)
+
+
+def full(
+    value: float, height: int = 480, width: int = 640
+) -> FillNode:
+  return FillNode(value=float(value), width=width, height=height)
+
+
+def zeros(height: int = 480, width: int = 640) -> FillNode:
+  return FillNode(value=0.0, width=width, height=height)
+
+
+def ones(height: int = 480, width: int = 640) -> FillNode:
+  return FillNode(value=1.0, width=width, height=height)
+
+
+def warp(img: Node, matrix=None) -> WarpNode:
+  return WarpNode(source=img, matrix=matrix)
 
 
 def gaussian_laplace(img: Node, sigma: float = 1.0) -> GaussianLaplaceNode:
@@ -455,12 +576,40 @@ def gaussian_gradient_magnitude(
   return GaussianGradientMagnitudeNode(source=img, sigma=sigma)
 
 
+def threshold(img: Node) -> ThresholdNode:
+  return ThresholdNode(source=img)
+
+
+def digitize(img: Node, thresh: ScalarOrNode) -> DigitizeNode:
+  return DigitizeNode(source=img, thresh=thresh)
+
+
+def array_min(img: Node) -> ReduceNode:
+  return ReduceNode(op="min", source=img)
+
+
+def array_max(img: Node) -> ReduceNode:
+  return ReduceNode(op="max", source=img)
+
+
 def label(img: Node) -> LabelNode:
   return LabelNode(source=img)
 
 
-def threshold(img: Node) -> ThresholdNode:
-  return ThresholdNode(source=img)
+def add(a: ScalarOrNode, b: ScalarOrNode) -> PointwiseNode:
+  return PointwiseNode("add", a, b)
+
+
+def subtract(a: ScalarOrNode, b: ScalarOrNode) -> PointwiseNode:
+  return PointwiseNode("sub", a, b)
+
+
+def multiply(a: ScalarOrNode, b: ScalarOrNode) -> PointwiseNode:
+  return PointwiseNode("mul", a, b)
+
+
+def divide(a: ScalarOrNode, b: ScalarOrNode) -> PointwiseNode:
+  return PointwiseNode("div", a, b)
 
 
 def maximum(a: ScalarOrNode, b: ScalarOrNode) -> PointwiseNode:
@@ -471,57 +620,87 @@ def minimum(a: ScalarOrNode, b: ScalarOrNode) -> PointwiseNode:
   return PointwiseNode("min", a, b)
 
 
-def where(
-    cond: CompareNode, x: ScalarOrNode, y: ScalarOrNode = 0.0
-) -> WhereNode:
-  return WhereNode(cond, x, y)
-
-
-def digitize(img: Node, thresh: ScalarOrNode) -> DigitizeNode:
-  return DigitizeNode(img, thresh)
-
-
-def array_min(img: Node) -> ReduceNode:
-  return ReduceNode("min", img)
-
-
-def array_max(img: Node) -> ReduceNode:
-  return ReduceNode("max", img)
+def where(cond: Node, x: ScalarOrNode, y: ScalarOrNode = 0.0) -> WhereNode:
+  return WhereNode(cond=cond, x=x, y=y)
 
 
 # ==============================================================================
-# 5. Graph Topological Ordering (Includes scalar loop-bound dependencies)
+# 4. SciPy-Exact 1D Gaussian Filter Weights Precomputation
 # ==============================================================================
-def get_order(outputs: list[Node]) -> tuple[list[InputImage], list[Node]]:
-  visited = set()
-  inputs = []
-  steps = []
+def _gaussian_kernel1d(
+    sigma: float, order: int = 0, truncate: float = 4.0
+) -> list[float]:
+  radius = int(truncate * float(sigma) + 0.5)
+  sigma2 = sigma * sigma
+  x = list(range(-radius, radius + 1))
+  phi_x = [math.exp(-0.5 / sigma2 * (v * v)) for v in x]
+  s = sum(phi_x)
+  phi_x = [v / s for v in phi_x]
 
-  def visit(obj):
+  if order == 0:
+    return phi_x
+  elif order == 1:
+    return [-v / sigma2 * p for v, p in zip(x, phi_x)]
+  elif order == 2:
+    return [(v * v - sigma2) / (sigma2 * sigma2) * p for v, p in zip(x, phi_x)]
+  else:
+    raise ValueError(f"Unsupported Gaussian derivative order: {order}")
+
+
+# ==============================================================================
+# 5. Topological Graph Traversal
+# ==============================================================================
+def get_order(
+    outputs: list[Node],
+) -> tuple[list[InputImage], list[StateNode], list[Node]]:
+  visited: set[int] = set()
+  inputs: list[InputImage] = []
+  states: list[StateNode] = []
+  steps: list[Node] = []
+
+  def visit(obj: ScalarOrNode | FrameBound):
     if isinstance(obj, ScalarIndex):
       visit(obj.node)
       return
-    if not isinstance(obj, Node) or obj in visited:
+    if not isinstance(obj, Node):
       return
-    visited.add(obj)
+    obj_id = id(obj)
+    if obj_id in visited:
+      return
+    visited.add(obj_id)
 
-    # Ensure any dynamic scalar nodes used in `frame_range(start, end)` execute first
-    if not isinstance(obj, InputImage):
-      visit(obj.start_frame)
-      visit(obj.end_frame)
+    if isinstance(obj, FrameIndex):
+      return
+    if isinstance(obj, InputImage):
+      inputs.append(obj)
+      return
+    if isinstance(obj, StateNode):
+      states.append(obj)
+      for assign_node in obj._assignments:
+        visit(assign_node)
+      return
 
-    if isinstance(
+    visit(obj.start_frame)
+    visit(obj.end_frame)
+
+    if isinstance(obj, StateAssignNode):
+      visit(obj.target)
+      visit(obj.value)
+    elif isinstance(
         obj,
         (
             WarpNode,
             GaussianLaplaceNode,
             GaussianGradientMagnitudeNode,
-            LabelNode,
             ThresholdNode,
             ReduceNode,
+            LabelNode,
         ),
     ):
       visit(obj.source)
+    elif isinstance(obj, DigitizeNode):
+      visit(obj.source)
+      visit(obj.thresh)
     elif isinstance(obj, (PointwiseNode, CompareNode)):
       visit(obj.left)
       visit(obj.right)
@@ -529,23 +708,16 @@ def get_order(outputs: list[Node]) -> tuple[list[InputImage], list[Node]]:
       visit(obj.cond)
       visit(obj.x)
       visit(obj.y)
-    elif isinstance(obj, DigitizeNode):
-      visit(obj.source)
-      visit(obj.thresh)
 
-    if isinstance(obj, InputImage):
-      inputs.append(obj)
-    else:
-      steps.append(obj)
+    steps.append(obj)
 
   for out in outputs:
     visit(out)
-
-  return inputs, steps
+  return inputs, states, steps
 
 
 # ==============================================================================
-# 6. Warp Lookup Table & Graph Grouping Helpers
+# 6. Warp Matrix & Graph Grouping Helpers
 # ==============================================================================
 def _invert_3x3(m: list[list[float]]) -> list[list[float]]:
   """Pure-Python 3x3 matrix inversion."""
@@ -623,6 +795,9 @@ _OP_ENUM = {
     "div": "OP_DIV",
     "max": "OP_MAX",
     "min": "OP_MIN",
+    "or": "OP_OR",
+    "and": "OP_AND",
+    "xor": "OP_XOR",
 }
 _CMP_ENUM = {
     ">": "CMP_GT",
@@ -650,7 +825,12 @@ def _operand_expr(
     frame_elems: int,
     const_map: dict[float, str],
     bound_vars: dict[tuple[Node, int], str],
+    frame_idx_var: str,
 ) -> str:
+  if isinstance(val, FrameIndex):
+    return frame_idx_var
+  if isinstance(val, StateNode):
+    return val.var_name
   if isinstance(val, ScalarIndex):
     return f"{val.node.var_name} + {val.frame_idx}"
   if isinstance(val, Node):
@@ -710,10 +890,25 @@ def _collect_gaussian_weights(
   return weights_map
 
 
+def _uses_frame_index(steps: list[Node]) -> bool:
+  for step in steps:
+    if isinstance(step, (PointwiseNode, CompareNode)) and (
+        isinstance(step.left, FrameIndex) or isinstance(step.right, FrameIndex)
+    ):
+      return True
+    if isinstance(step, WhereNode) and (
+        isinstance(step.x, FrameIndex) or isinstance(step.y, FrameIndex)
+    ):
+      return True
+    if isinstance(step, DigitizeNode) and isinstance(step.thresh, FrameIndex):
+      return True
+  return False
+
+
 def generate_cuda(outputs: dict[str, Node]) -> str:
   output_nodes = list(outputs.values())
   output_set = set(output_nodes)
-  inputs, steps = get_order(output_nodes)
+  inputs, states, steps = get_order(output_nodes)
 
   for out_name, node in outputs.items():
     node.var_name = out_name
@@ -721,6 +916,7 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
   const_map = _collect_constants(steps)
   weights_map = _collect_gaussian_weights(steps)
   warp_tables, warp_node_to_var = _collect_warp_matrices(steps)
+  needs_frame_idx = _uses_frame_index(steps)
 
   img_w = inputs[0].width if inputs else 640
   img_h = inputs[0].height if inputs else 480
@@ -733,7 +929,7 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
   lines = [
       f"#define IMG_WIDTH {img_w}",
       f"#define IMG_HEIGHT {img_h}",
-      '#include "src/kernels.cuh"',
+      '#include "kernels.cuh"',
       "#include <cstdio>",
       "#include <fstream>",
       "#include <iostream>",
@@ -747,6 +943,13 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
   ]
 
   temp_buffers: list[str] = []
+  frame_idx_var = _fresh_var("d_frame_idx")
+
+  if needs_frame_idx:
+    lines.append(f"    float* {frame_idx_var};")
+    lines.append(f"    cudaMalloc(&{frame_idx_var}, sizeof(float));")
+    temp_buffers.append(frame_idx_var)
+    lines.append("")
 
   # 1. Upload literal scalar constants to device
   for val, cname in const_map.items():
@@ -776,8 +979,23 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
   if weights_map:
     lines.append("")
 
-  # 3. Allocate intermediate buffers
+  # 3. Allocate and initialize persistent StateNodes
+  for st in states:
+    if st not in output_set:
+      lines.append(f"    float* {st.var_name};")
+      lines.append(
+          f"    cudaMalloc(&{st.var_name}, {st.width * st.height} *"
+          " sizeof(float));"
+      )
+      temp_buffers.append(st.var_name)
+    lines.append(f"    fill({st.var_name}, {st.init_value}f);")
+  if states:
+    lines.append("")
+
+  # 4. Allocate intermediate buffers
   for step in steps:
+    if isinstance(step, StateAssignNode):
+      continue
     if step not in output_set:
       elems_per_frame = 1 if step.is_scalar else (step.width * step.height)
       total_elems = step.max_frames * elems_per_frame
@@ -788,7 +1006,7 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
       temp_buffers.append(step.var_name)
   lines.append("")
 
-  # 4. Group consecutive steps sharing (start_frame, end_frame) safely
+  # 5. Group consecutive steps sharing (start_frame, end_frame) safely
   bound_vars: dict[tuple[Node, int], str] = {}
 
   def ensure_bound_downloaded(bound: FrameBound) -> str:
@@ -825,13 +1043,35 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
     c_start = ensure_bound_downloaded(start_f)
     c_end = ensure_bound_downloaded(end_f)
     lines.append(f"    for (int f = {c_start}; f < {c_end}; ++f) {{")
+    if needs_frame_idx:
+      lines.append("        float h_f = static_cast<float>(f);")
+      lines.append(
+          f"        cudaMemcpy({frame_idx_var}, &h_f, sizeof(float),"
+          " cudaMemcpyHostToDevice);"
+      )
+
     for step in group:
       frame_elems = step.width * step.height
       dst_stride = 1 if step.is_scalar else frame_elems
       dst_ptr = f"{step.var_name} + (f - ({c_start})) * {dst_stride}"
 
-      if isinstance(step, WarpNode):
-        src_ptr = _operand_expr(step.source, frame_elems, const_map, bound_vars)
+      if isinstance(step, StateAssignNode):
+        val_elems = step.value.width * step.value.height
+        val_ptr = _operand_expr(
+            step.value, val_elems, const_map, bound_vars, frame_idx_var
+        )
+        lines.append(
+            f"        cudaMemcpy({step.target.var_name}, {val_ptr},"
+            f" {frame_elems} * sizeof(float), cudaMemcpyDeviceToDevice);"
+        )
+
+      elif isinstance(step, FillNode):
+        lines.append(f"        fill({dst_ptr}, {step.value}f);")
+
+      elif isinstance(step, WarpNode):
+        src_ptr = _operand_expr(
+            step.source, frame_elems, const_map, bound_vars, frame_idx_var
+        )
         wvar = warp_node_to_var[step]
         lines.append(
             f"        warp_kernel<<<PIXEL_BLOCKS, BLOCK>>>({src_ptr},"
@@ -839,7 +1079,9 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
         )
 
       elif isinstance(step, GaussianLaplaceNode):
-        src_ptr = _operand_expr(step.source, frame_elems, const_map, bound_vars)
+        src_ptr = _operand_expr(
+            step.source, frame_elems, const_map, bound_vars, frame_idx_var
+        )
         w0_name, w0_taps = weights_map[(float(step.sigma), 0)]
         w2_name, _ = weights_map[(float(step.sigma), 2)]
         lines.append(
@@ -848,7 +1090,9 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
         )
 
       elif isinstance(step, GaussianGradientMagnitudeNode):
-        src_ptr = _operand_expr(step.source, frame_elems, const_map, bound_vars)
+        src_ptr = _operand_expr(
+            step.source, frame_elems, const_map, bound_vars, frame_idx_var
+        )
         w0_name, w0_taps = weights_map[(float(step.sigma), 0)]
         w1_name, _ = weights_map[(float(step.sigma), 1)]
         lines.append(
@@ -858,12 +1102,16 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
 
       elif isinstance(step, ThresholdNode):
         src_elems = step.source.width * step.source.height
-        src_ptr = _operand_expr(step.source, src_elems, const_map, bound_vars)
+        src_ptr = _operand_expr(
+            step.source, src_elems, const_map, bound_vars, frame_idx_var
+        )
         lines.append(f"        otsu_threshold({src_ptr}, ws, {dst_ptr});")
 
       elif isinstance(step, ReduceNode):
         src_elems = step.source.width * step.source.height
-        src_ptr = _operand_expr(step.source, src_elems, const_map, bound_vars)
+        src_ptr = _operand_expr(
+            step.source, src_elems, const_map, bound_vars, frame_idx_var
+        )
         idx = 0 if step.op == "min" else 1
         lines.append(
             f"        minmax({src_ptr}, nullptr, ws, ws.otsu_minmax, nullptr);"
@@ -875,19 +1123,25 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
 
       elif isinstance(step, LabelNode):
         src_elems = step.source.width * step.source.height
-        src_ptr = _operand_expr(step.source, src_elems, const_map, bound_vars)
-        lines.append(
-            f"        label(reinterpret_cast<const int*>({src_ptr}), ws,"
-            f" ws.part_cnt);"
+        src_ptr = _operand_expr(
+            step.source, src_elems, const_map, bound_vars, frame_idx_var
         )
         lines.append(
-            f"        cudaMemcpy({dst_ptr}, ws.part_cnt, sizeof(float),"
-            " cudaMemcpyDeviceToDevice);"
+            f"        float_to_int_mask_kernel<<<PIXEL_BLOCKS, BLOCK>>>({src_ptr},"
+            " ws.labels);"
+        )
+        lines.append("        label(ws.labels, ws, ws.part_cnt);")
+        lines.append(
+            f"        int_to_float_scalar_kernel<<<1, 1>>>(ws.part_cnt, {dst_ptr});"
         )
 
       elif isinstance(step, PointwiseNode):
-        a_expr = _operand_expr(step.left, frame_elems, const_map, bound_vars)
-        b_expr = _operand_expr(step.right, frame_elems, const_map, bound_vars)
+        a_expr = _operand_expr(
+            step.left, frame_elems, const_map, bound_vars, frame_idx_var
+        )
+        b_expr = _operand_expr(
+            step.right, frame_elems, const_map, bound_vars, frame_idx_var
+        )
         sa, sb = _operand_stride(step.left), _operand_stride(step.right)
         lines.append(
             f"        pointwise_kernel<<<PIXEL_BLOCKS, BLOCK>>>({a_expr}, {sa},"
@@ -895,8 +1149,12 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
         )
 
       elif isinstance(step, CompareNode):
-        a_expr = _operand_expr(step.left, frame_elems, const_map, bound_vars)
-        b_expr = _operand_expr(step.right, frame_elems, const_map, bound_vars)
+        a_expr = _operand_expr(
+            step.left, frame_elems, const_map, bound_vars, frame_idx_var
+        )
+        b_expr = _operand_expr(
+            step.right, frame_elems, const_map, bound_vars, frame_idx_var
+        )
         sa, sb = _operand_stride(step.left), _operand_stride(step.right)
         lines.append(
             f"        compare_kernel<<<PIXEL_BLOCKS, BLOCK>>>({a_expr}, {sa},"
@@ -904,9 +1162,15 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
         )
 
       elif isinstance(step, WhereNode):
-        cond_ptr = _operand_expr(step.cond, frame_elems, const_map, bound_vars)
-        x_expr = _operand_expr(step.x, frame_elems, const_map, bound_vars)
-        y_expr = _operand_expr(step.y, frame_elems, const_map, bound_vars)
+        cond_ptr = _operand_expr(
+            step.cond, frame_elems, const_map, bound_vars, frame_idx_var
+        )
+        x_expr = _operand_expr(
+            step.x, frame_elems, const_map, bound_vars, frame_idx_var
+        )
+        y_expr = _operand_expr(
+            step.y, frame_elems, const_map, bound_vars, frame_idx_var
+        )
         sx, sy = _operand_stride(step.x), _operand_stride(step.y)
         lines.append(
             f"        where_kernel<<<PIXEL_BLOCKS, BLOCK>>>({cond_ptr},"
@@ -914,9 +1178,11 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
         )
 
       elif isinstance(step, DigitizeNode):
-        src_ptr = _operand_expr(step.source, frame_elems, const_map, bound_vars)
+        src_ptr = _operand_expr(
+            step.source, frame_elems, const_map, bound_vars, frame_idx_var
+        )
         thresh_expr = _operand_expr(
-            step.thresh, frame_elems, const_map, bound_vars
+            step.thresh, frame_elems, const_map, bound_vars, frame_idx_var
         )
         lines.append(
             f"        digitize_kernel<<<PIXEL_BLOCKS, BLOCK>>>({src_ptr},"
@@ -930,7 +1196,7 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
   lines.append("    ws.free();")
   lines.append("}")
 
-  # 5. Generate standalone main() with file I/O, precomputed warp tables, and GPU timing
+  # 6. Generate standalone main() with file I/O, GPU warp build, and timing
   lines.extend([
       "",
       (

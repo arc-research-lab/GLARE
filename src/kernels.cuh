@@ -299,7 +299,8 @@ __global__ void gradient_magnitude_axis1_kernel(const float* __restrict__ v_o1, 
 // 6. Generic DSL Pointwise, Compare, Where, and Digitize Kernels
 // ===========================================================================
 enum PointwiseOp { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MAX, OP_MIN };
-enum CompareOp   { CMP_GT, CMP_GE, CMP_LT, CMP_LE, CMP_EQ, CMP_NE };
+
+enum PointwiseOp { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MAX, OP_MIN, OP_OR, OP_AND, OP_XOR };
 
 __global__ void pointwise_kernel(const float* a, int stride_a, const float* b, int stride_b,
                                  float* out, PointwiseOp op) {
@@ -314,6 +315,9 @@ __global__ void pointwise_kernel(const float* a, int stride_a, const float* b, i
         case OP_DIV: out[p] = __fdiv_rn(va, vb); break;
         case OP_MAX: out[p] = numpy_maximum(va, vb); break;
         case OP_MIN: out[p] = nan_min(va, vb); break;
+        case OP_OR:  out[p] = (va != 0.0f || vb != 0.0f) ? 1.0f : 0.0f; break;
+        case OP_AND: out[p] = (va != 0.0f && vb != 0.0f) ? 1.0f : 0.0f; break;
+        case OP_XOR: out[p] = static_cast<float>(static_cast<int>(va) ^ static_cast<int>(vb)); break;
     }
 }
 
