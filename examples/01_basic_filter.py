@@ -11,17 +11,17 @@ data_063 = InputImage(
     height=480,
     width=640,
     total_frames=10,
-    path="sample_data/data063_full.txt",  # Reads input floats from data_063.txt
+    path="sample_data/data063_sample.txt",  # Reads input floats from data_063.txt
 )
 data_021 = InputImage(
     name="data_021",
     height=480,
     width=640,
     total_frames=100,
-    path="sample_data/data021_full.txt",  # Reads input floats from data_021.txt
+    path="sample_data/data021_sample.txt",  # Reads input floats from data_021.txt
 )
 
-with frame_range(0, 30):
+with frame_range(0, 10):
   warped = warp(data_021)
   blurred = gaussian_laplace(warped, sigma=1.0)
 
