@@ -1,0 +1,22 @@
+# python packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.venv/
+venv/
+
+# cuda generation
+*.cu
+*.o
+*.so
+*.a
+*.exe
+*.exp
+*.lib
+
+# input / output data
+*.txt
+!requirements.txt
