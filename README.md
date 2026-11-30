@@ -1,6 +1,6 @@
-# GLARE
+# **GLARE:** **G**PU **L**PBF **A**ccelerator for **R**eal-time **E**xtraction
 
-**GLARE:** **G**PU **L**PBF **A**ccelerator for **R**eal-time **E**xtraction, designed for domain experts who need to perform feature extraction in based on infrared camera video streams. 
+GLARE is designed for domain experts who need to perform feature extraction in based on infrared camera video streams. 
 
 GLARE uses a Python-based domain specific language to compile multi-frame image processing pipelines into zero-overhead CUDA code that can be directly compiled and run on any GPU. 
 
@@ -11,7 +11,7 @@ GLARE uses a Python-based domain specific language to compile multi-frame image 
 
 ## Installation 
    ```bash
-   git clone [https://github.com/arc-research-lab/GLARE.git](https://github.com/arc-research-lab/GLARE.git)
+   git clone https://github.com/arc-research-lab/GLARE.git
    cd GLARE
    ```
    
