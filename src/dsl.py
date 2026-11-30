@@ -929,7 +929,7 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
   lines = [
       f"#define IMG_WIDTH {img_w}",
       f"#define IMG_HEIGHT {img_h}",
-      '#include "kernels.cuh"',
+      '#include "src/kernels.cuh"',
       "#include <cstdio>",
       "#include <fstream>",
       "#include <iostream>",
