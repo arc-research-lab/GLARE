@@ -20,3 +20,4 @@ venv/
 # input / output data
 *.txt
 !requirements.txt
+!sample_data/**
