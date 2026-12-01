@@ -57,3 +57,23 @@ nvcc -O3 -arch=native generated.cu -o pipeline
 Input files are expected to be plain-text whitespace-separated floats, ordered as ```total_frames x height x width```. 
 
 Outputs are stored as 2D frames of ```height``` rows with ```width``` floats per row. Per-frame scalars are written as one value per line.
+
+## Integration with `extract.cpp`
+
+`extract.cpp` is a script that generates input `.txt` files (used by GLARE) from metadata and .seq files. 
+
+You can use `extract.cpp` through the following:
+1. Define image constants: `IMG_HEIGHT`, `IMG_WIDTH`, `PADDED_HEIGHT`, `PADDED_WIDTH`.
+2. Define the original emissivity value used when image collection occurred (`E_ORIG`).
+3. Update line 51 to point to your installation of `Image-ExifTool`. 
+4. Update line 224 to point to where your `.seq` file is located.
+5. Update lines 241 to 244 according to your naming conventions.
+
+You can compile `extract.cpp` using:
+`g++ -O3 -std=c++17 -pthread extract.cpp -o extract`
+
+General steps to use `extract.cpp` and **GLARE**:
+1. Write your desired pipeline
+2. Generate and compile your pipeline to CUDA using GLARE
+3. Edit `extract.cpp`, compile, and run it to generate `.bin` files to your desired directory (that the CUDA code reads from).
+4. Run your pipeline on the GPU with `./pipeline`.

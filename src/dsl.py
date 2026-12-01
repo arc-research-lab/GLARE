@@ -1203,6 +1203,7 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
           "static void load_txt(const std::string& path, std::vector<float>&"
           " buf) {"
       ),
+      
       "    std::ifstream in(path);",
       "    if (!in) {",
       (
@@ -1243,6 +1244,14 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
       "    }",
       "}",
       "",
+            "static void load_bin(const std::string& path, std::vector<float>& buf) {",
+      "    std::ifstream in(path, std::ios::binary);",
+      "    if (!in) {",
+      '        std::cerr << "Failed to open binary input file: " << path << "\\n";',
+      "        std::exit(1);",
+      "    }",
+      "    in.read(reinterpret_cast<char*>(buf.data()), buf.size() * sizeof(float));",
+      "}",
       "int main() {",
   ])
   call_args = []
@@ -1253,7 +1262,8 @@ def generate_cuda(outputs: dict[str, Node]) -> str:
       lines.append(
           f"    std::vector<float> h_{inp.var_name}({total_elems}, 0.0f);"
       )
-      lines.append(f'    load_txt("{inp.path}", h_{inp.var_name});')
+      loader = "load_bin" if inp.path.endswith(".bin") else "load_txt"
+      lines.append(f'    {loader}("{inp.path}", h_{inp.var_name});')
     else:
       lines.append(
           f"    std::vector<float> h_{inp.var_name}({total_elems}, 2.0f);"
